@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: overtime-salary
+    runtime: node
+    plan: free
+    buildCommand: echo ok
+    startCommand: npm start
