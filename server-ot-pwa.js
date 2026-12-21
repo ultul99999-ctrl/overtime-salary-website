@@ -1,0 +1,477 @@
+// 工廠族加班薪資追蹤：Node 內建 http、無外部套件
+// 有 DATABASE_URL（Neon Postgres）就存雲端，重新部署／重啟不清空；沒有就存本機 data.json（僅測試）
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+// 註冊碼只認環境變數 REGISTER_CODE（逗號分隔多組，任一正確可註冊）；未設定時開放註冊
+const REGISTER_CODES = String(process.env.REGISTER_CODE || '').split(',').map(s => s.trim()).filter(Boolean);
+// 管理員密碼只認環境變數 ADMIN_PASSWORD；未設定時管理功能停用
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '');
+if (!ADMIN_PASSWORD) console.log('警告：未設定管理員密碼（ADMIN_PASSWORD），管理功能停用，無法產生一次性註冊碼');
+const DATABASE_URL = process.env.DATABASE_URL || '';
+// 有人註冊寄信通知：Web3Forms 存取金鑰只認環境變數，綁賣家信箱；未設定就不寄、不擋註冊
+const WEB3FORMS_ACCESS_KEY = process.env.WEB3FORMS_ACCESS_KEY || '';
+const WEB3FORMS_API_URL = process.env.WEB3FORMS_API_URL || 'https://api.web3forms.com/submit';
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const RESEND_API_URL = process.env.RESEND_API_URL || 'https://api.resend.com/emails';
+const NOTIFY_TO_EMAIL = process.env.NOTIFY_TO_EMAIL || '';
+if (!RESEND_API_KEY && !WEB3FORMS_ACCESS_KEY) console.log('提醒：未設定註冊通知信箱金鑰，有人註冊不會寄信通知');
+const DATA_FILE = path.join(__dirname, 'data.json');
+const INDEX = path.join(__dirname, 'public', 'index.html');
+
+// 安裝版 App 檔案（manifest／圖示／service worker）
+const PWA_FILES = { '/manifest.webmanifest': 'application/manifest+json; charset=utf-8', '/sw.js': 'text/javascript; charset=utf-8', '/icon-192.png': 'image/png', '/icon-512.png': 'image/png' };
+function servePwa(req, res, pathname) {
+  const type = PWA_FILES[pathname];
+  if (!type || req.method !== 'GET') return false;
+  try {
+    const data = fs.readFileSync(path.join(__dirname, 'public', pathname.slice(1)));
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': pathname === '/sw.js' ? 'no-cache' : 'public, max-age=86400' });
+    res.end(data);
+  } catch { res.writeHead(404); res.end('not found'); }
+  return true;
+}
+
+
+let root = { users: [], sessions: {}, registerCodes: [], adminSessions: {} };
+const id = () => crypto.randomBytes(8).toString('hex');
+const DEFAULT_SETTINGS = () => ({
+  salary: 31000, allowanceName: '拌料津貼', allowancePerDay: 200, laborDeduction: 795, healthDeduction: 493,
+  settleDay: 25, weekdayRate1: 1.34, weekdayRate2: 1.67,
+  restRate1: 1.34, restRate2: 1.67, restRate3: 2.67
+});
+function normalize() {
+  if (!Array.isArray(root.users)) root.users = [];
+  if (!root.sessions || typeof root.sessions !== 'object') root.sessions = {};
+  if (!Array.isArray(root.registerCodes)) root.registerCodes = [];
+  if (!root.adminSessions || typeof root.adminSessions !== 'object') root.adminSessions = {};
+  root.users.forEach(u => {
+    const raw = u.settings || {};
+    // 舊版勞健保合併一格：依預設比例拆成勞保／健保，總額不變
+    if (raw.laborDeduction == null && raw.healthDeduction == null && Number.isFinite(Number(raw.deduction))) {
+      const total = Math.max(0, Number(raw.deduction));
+      raw.laborDeduction = Math.round(total * 795 / 1288);
+      raw.healthDeduction = total - raw.laborDeduction;
+    }
+    u.settings = Object.assign(DEFAULT_SETTINGS(), raw);
+    delete u.settings.deduction;
+    if (!Array.isArray(u.records)) u.records = [];
+    if (!u.actuals || typeof u.actuals !== 'object') u.actuals = {};
+  });
+}
+function loadFile() {
+  try { root = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { root = { users: [], sessions: {}, registerCodes: [], adminSessions: {} }; }
+  normalize();
+}
+// Neon SQL over HTTP：不用裝套件
+async function neonQuery(query, params) {
+  const host = new URL(DATABASE_URL).hostname;
+  const apiHost = 'api.' + host.split('.').slice(1).join('.');
+  const r = await fetch(`https://${apiHost}/sql`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Neon-Connection-String': DATABASE_URL },
+    body: JSON.stringify({ query, params: params || [] })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('資料庫錯誤：' + (d.message || r.status));
+  return d.rows || [];
+}
+let saveTimer = null, saveWriting = false, savePending = false;
+async function writeToDb() {
+  if (saveWriting) { savePending = true; return; }
+  saveWriting = true;
+  try {
+    await neonQuery(
+      `INSERT INTO overtime_state (id, data, updated_at) VALUES (1, $1::jsonb, now())
+       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+      [JSON.stringify(root)]);
+  } catch (e) {
+    console.error('存入資料庫失敗，稍後重試：', e.message);
+    savePending = true;
+    setTimeout(() => { if (savePending) { savePending = false; writeToDb(); } }, 5000);
+  } finally {
+    saveWriting = false;
+    if (savePending) { savePending = false; writeToDb(); }
+  }
+}
+function save() {
+  try {
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(root, null, 2));
+    fs.renameSync(tmp, DATA_FILE);
+  } catch {}
+  if (!DATABASE_URL) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(writeToDb, 200);
+}
+async function initStorage() {
+  if (!DATABASE_URL) {
+    loadFile(); save();
+    console.log('儲存模式：本機檔案 data.json（未設定 DATABASE_URL，僅供測試）');
+    return;
+  }
+  let lastErr;
+  for (let i = 0; i < 5; i++) {
+    try {
+      await neonQuery('CREATE TABLE IF NOT EXISTS overtime_state (id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
+      const rows = await neonQuery('SELECT data FROM overtime_state WHERE id = 1');
+      if (rows.length && rows[0].data) { root = rows[0].data; normalize(); console.log('儲存模式：雲端資料庫，已載入既有資料'); }
+      else { loadFile(); console.log('儲存模式：雲端資料庫，第一次建立'); }
+      await writeToDb();
+      return;
+    } catch (e) {
+      lastErr = e;
+      console.error(`連接資料庫失敗（第 ${i + 1} 次）：`, e.message);
+      await new Promise(r => setTimeout(r, 2000 * (i + 1)));
+    }
+  }
+  console.error('無法連接資料庫，停止啟動以保護資料：', lastErr && lastErr.message);
+  process.exit(1);
+}
+function hashPw(pw, salt) { return crypto.scryptSync(pw, salt, 64).toString('hex'); }
+function setPw(u, pw) { u.salt = crypto.randomBytes(16).toString('hex'); u.passHash = hashPw(pw, u.salt); }
+function checkPw(u, pw) {
+  const h = Buffer.from(hashPw(pw, u.salt), 'hex'), s = Buffer.from(u.passHash, 'hex');
+  return h.length === s.length && crypto.timingSafeEqual(h, s);
+}
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const normEmail = v => String(v || '').trim().toLowerCase();
+// 一次性註冊碼：雜湊儲存、綁買家信箱、用過即失效
+function makeCodeText() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const part = () => Array.from(crypto.randomBytes(4)).map(b => chars[b % chars.length]).join('');
+  return part() + '-' + part() + '-' + part();
+}
+function hashCode(code, salt) { return crypto.scryptSync(code, salt, 32).toString('hex'); }
+function findCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  if (!c) return null;
+  return root.registerCodes.find(r => {
+    const h = Buffer.from(hashCode(c, r.salt), 'hex'), s2 = Buffer.from(r.codeHash, 'hex');
+    return h.length === s2.length && crypto.timingSafeEqual(h, s2);
+  }) || null;
+}
+function isAdminReq(req) {
+  if (!ADMIN_PASSWORD) return false;
+  const m = /(?:^|;\s*)asid=([a-f0-9]+)/.exec(req.headers.cookie || '');
+  return !!(m && root.adminSessions[m[1]]);
+}
+function checkAdminPw(pw) {
+  if (!ADMIN_PASSWORD) return false;
+  const a = crypto.createHash('sha256').update(String(pw || '')).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function sendJson(res, code, obj, headers) {
+  res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers || {}));
+  res.end(JSON.stringify(obj));
+}
+function readBody(req) {
+  return new Promise(resolve => {
+    let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
+  });
+}
+function sessionUser(req) {
+  const m = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '');
+  if (!m) return null;
+  const uid = root.sessions[m[1]];
+  return root.users.find(u => u.id === uid) || null;
+}
+function startSession(res, user) {
+  const sid = crypto.randomBytes(24).toString('hex');
+  root.sessions[sid] = user.id; save();
+  return { 'Set-Cookie': `sid=${sid}; HttpOnly; Path=/; Max-Age=${60 * 60 * 24 * 180}; SameSite=Lax` };
+}
+const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : (d || 0); };
+function cleanRecord(r) {
+  return {
+    id: r.id || id(),
+    date: /^\d{4}-\d{2}-\d{2}$/.test(r.date || '') ? r.date : '',
+    allowance: !!r.allowance,
+    weekdayHours: Math.max(0, num(r.weekdayHours)),
+    restHours: Math.max(0, num(r.restHours)),
+    leaveDeduction: Math.max(0, num(r.leaveDeduction)),
+    note: String(r.note || '').slice(0, 100)
+  };
+}
+function publicUser(u) {
+  return { account: u.account, email: u.email || '', settings: u.settings, records: u.records, actuals: u.actuals };
+}
+// 期別：結算日 D，期別結束日為每月 D 日，紀錄日期 > 上期結束日且 <= 本期結束日
+function periodRange(endKey, settleDay) {
+  const [y, m] = endKey.split('-').map(Number);
+  const end = new Date(Date.UTC(y, m - 1, settleDay));
+  const prevEnd = new Date(Date.UTC(y, m - 2, settleDay));
+  const fmt = d => d.toISOString().slice(0, 10);
+  return { startExclusive: fmt(prevEnd), end: fmt(end) };
+}
+
+
+async function sendNotifyEmail(subject, message, replyEmail, replyName) {
+  if (RESEND_API_KEY && NOTIFY_TO_EMAIL) {
+    try {
+      const r = await fetch(RESEND_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + RESEND_API_KEY },
+        body: JSON.stringify({
+          from: '工廠族加班薪資追蹤 <onboarding@resend.dev>',
+          to: [NOTIFY_TO_EMAIL],
+          subject,
+          text: message,
+          reply_to: replyEmail || undefined
+        }),
+        signal: AbortSignal.timeout(8000)
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        console.error('註冊通知信寄送失敗：', r.status, String(d.message || JSON.stringify(d)).slice(0, 200));
+        return { ok: false, error: '通知信寄送失敗，請檢查通知信箱金鑰是否正確' };
+      }
+      console.log('註冊通知信已寄出');
+      return { ok: true };
+    } catch (e) {
+      console.error('註冊通知信寄送失敗：', e.message);
+      return { ok: false, error: '通知信寄送失敗，請稍後再試' };
+    }
+  }
+  if (!WEB3FORMS_ACCESS_KEY) return { ok: false, error: '尚未設定通知信箱金鑰' };
+  try {
+    const r = await fetch(WEB3FORMS_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Origin: 'https://overtime-salary.onrender.com', Referer: 'https://overtime-salary.onrender.com/' },
+      body: JSON.stringify({
+        access_key: WEB3FORMS_ACCESS_KEY,
+        subject,
+        from_name: '工廠族加班薪資追蹤',
+        name: replyName || '註冊通知',
+        email: replyEmail || 'notice@overtime-salary.onrender.com',
+        message
+      }),
+      signal: AbortSignal.timeout(8000)
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.success === false) {
+      console.error('註冊通知信寄送失敗：', r.status, String(d.message || JSON.stringify(d)).slice(0, 200));
+      return { ok: false, error: '通知信寄送失敗，請檢查通知信箱金鑰是否正確' };
+    }
+    console.log('註冊通知信已寄出');
+    return { ok: true };
+  } catch (e) {
+    console.error('註冊通知信寄送失敗：', e.message);
+    return { ok: false, error: '通知信寄送失敗，請稍後再試' };
+  }
+}
+function notifyRegistration(u) {
+  const when = new Date(u.createdAt).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+  const message = [
+    '有人註冊「工廠族加班薪資追蹤」了。',
+    '',
+    '帳號：' + u.account,
+    '信箱：' + u.email,
+    '註冊時間：' + when,
+    '目前共 ' + root.users.length + ' 人註冊。',
+    '',
+    '看買家名單：https://overtime-salary.onrender.com/admin'
+  ].join('\n');
+  // 不擋註冊：寄信在背景做，失敗只寫紀錄
+  sendNotifyEmail('【加班薪資追蹤】有人註冊了：' + u.account, message, u.email, u.account);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  try {
+    if (servePwa(req, res, p)) return;
+    if (p === '/' || p === '/index.html' || p === '/admin') {
+      const headers = { 'Content-Type': 'text/html; charset=utf-8' };
+      if (p === '/admin') { headers['X-Robots-Tag'] = 'noindex, nofollow'; headers['Cache-Control'] = 'no-store'; }
+      res.writeHead(200, headers);
+      return res.end(fs.readFileSync(INDEX));
+    }
+    if (p === '/api/register' && req.method === 'POST') {
+      const b = await readBody(req);
+      const account = String(b.account || '').trim(), pw = String(b.password || '');
+      const email = normEmail(b.email);
+      if (!EMAIL_RE.test(email)) return sendJson(res, 400, { error: '請填正確的信箱，註冊碼是綁這個信箱的' });
+      if (!/^[A-Za-z0-9]+$/.test(account)) return sendJson(res, 400, { error: '帳號只能用英文或數字，不能用中文' });
+      if (pw.length < 6) return sendJson(res, 400, { error: '密碼至少 6 個字' });
+      if (root.users.some(u => u.account.toLowerCase() === account.toLowerCase()))
+        return sendJson(res, 400, { error: '這個帳號已經有人用了，換一個' });
+      if (root.users.some(u => normEmail(u.email) === email))
+        return sendJson(res, 400, { error: '這個信箱已經註冊過了，請直接登入' });
+      const codeText = String(b.registerCode || '').trim();
+      let oneTime = null;
+      if (REGISTER_CODES.includes(codeText)) {
+        // 環境變數備用碼：不綁信箱、不限次數（主要請用一次性註冊碼）
+      } else {
+        oneTime = findCode(codeText);
+        if (!oneTime) return sendJson(res, 400, { error: '註冊碼不正確，請向賣家索取正確註冊碼' });
+        if (oneTime.usedAt) return sendJson(res, 400, { error: '這組註冊碼已經用過了，每組只能註冊一次，請向賣家索取新註冊碼' });
+        if (normEmail(oneTime.email) !== email)
+          return sendJson(res, 400, { error: '註冊碼和信箱不相符，請填購買時留給賣家的信箱' });
+      }
+      const u = { id: id(), account, email, settings: DEFAULT_SETTINGS(), records: [], actuals: {}, createdAt: new Date().toISOString(), lastLoginAt: new Date().toISOString() };
+      setPw(u, pw); root.users.push(u);
+      if (oneTime) { oneTime.usedAt = new Date().toISOString(); oneTime.usedByAccount = account; }
+      notifyRegistration(u);
+      const h = startSession(res, u);
+      return sendJson(res, 200, { ok: true, user: publicUser(u) }, h);
+    }
+    if (p === '/api/login' && req.method === 'POST') {
+      const b = await readBody(req);
+      const u = root.users.find(x => x.account.toLowerCase() === String(b.account || '').trim().toLowerCase());
+      if (!u || !checkPw(u, String(b.password || '')))
+        return sendJson(res, 400, { error: '帳號或密碼不對，再檢查一次' });
+      u.lastLoginAt = new Date().toISOString();
+      const h = startSession(res, u);
+      return sendJson(res, 200, { ok: true, user: publicUser(u) }, h);
+    }
+    if (p === '/api/logout' && req.method === 'POST') {
+      const m = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '');
+      if (m) delete root.sessions[m[1]];
+      save();
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; Path=/; Max-Age=0' });
+    }
+    if (p === '/api/admin/login' && req.method === 'POST') {
+      if (!ADMIN_PASSWORD) return sendJson(res, 400, { error: '管理功能未啟用，請先在主機後台設定管理員密碼' });
+      const b = await readBody(req);
+      if (!checkAdminPw(b.password)) return sendJson(res, 400, { error: '管理員密碼不對' });
+      const asid = crypto.randomBytes(24).toString('hex');
+      root.adminSessions[asid] = Date.now(); save();
+      return sendJson(res, 200, { ok: true },
+        { 'Set-Cookie': `asid=${asid}; HttpOnly; Path=/; Max-Age=${60 * 60 * 12}; SameSite=Lax` });
+    }
+    if (p === '/api/admin/logout' && req.method === 'POST') {
+      const m = /(?:^|;\s*)asid=([a-f0-9]+)/.exec(req.headers.cookie || '');
+      if (m) delete root.adminSessions[m[1]];
+      save();
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'asid=; HttpOnly; Path=/; Max-Age=0' });
+    }
+    if (p.startsWith('/api/admin/')) {
+      if (!ADMIN_PASSWORD) return sendJson(res, 400, { error: '管理功能未啟用，請先在主機後台設定管理員密碼' });
+      if (!isAdminReq(req)) return sendJson(res, 401, { error: '請先登入管理員' });
+      if (p === '/api/admin/users' && req.method === 'GET') {
+        const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+        const all = root.users.slice()
+          .sort((a, b2) => String(b2.createdAt || '').localeCompare(String(a.createdAt || '')))
+          .map(u => ({
+            account: u.account, email: u.email || '',
+            createdAt: u.createdAt || null, lastLoginAt: u.lastLoginAt || null,
+            recordCount: Array.isArray(u.records) ? u.records.length : 0
+          }));
+        const users = q ? all.filter(u =>
+          u.account.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)) : all;
+        return sendJson(res, 200, { total: all.length, users, notifyEnabled: !!(RESEND_API_KEY && NOTIFY_TO_EMAIL) });
+      }
+      if (p === '/api/admin/test-notify' && req.method === 'POST') {
+        const r = await sendNotifyEmail('【加班薪資追蹤】註冊通知測試信',
+          '這是測試信。收到這封，代表之後有人註冊時，你的信箱會收到通知（帳號、信箱、註冊時間、目前總人數）。\n\n看買家名單：https://overtime-salary.onrender.com/admin', '', '註冊通知');
+        if (!r.ok) return sendJson(res, 400, { error: r.error });
+        return sendJson(res, 200, { ok: true });
+      }
+      if (p === '/api/admin/codes' && req.method === 'GET') {
+        const list = root.registerCodes.slice().reverse().map(r => ({
+          email: r.email, tail: r.tail, createdAt: r.createdAt,
+          usedAt: r.usedAt || null, usedByAccount: r.usedByAccount || ''
+        }));
+        return sendJson(res, 200, { codes: list });
+      }
+      if (p === '/api/admin/codes' && req.method === 'POST') {
+        const b = await readBody(req);
+        const email = normEmail(b.email);
+        if (!EMAIL_RE.test(email)) return sendJson(res, 400, { error: '請填買家正確的信箱' });
+        let codeText = makeCodeText();
+        while (findCode(codeText)) codeText = makeCodeText();
+        const salt = crypto.randomBytes(16).toString('hex');
+        root.registerCodes.push({
+          id: id(), email, salt, codeHash: hashCode(codeText, salt),
+          tail: codeText.slice(-4), createdAt: new Date().toISOString(), usedAt: null, usedByAccount: ''
+        });
+        save();
+        return sendJson(res, 200, { ok: true, email, code: codeText });
+      }
+      return sendJson(res, 404, { error: '找不到這一頁' });
+    }
+    const user = sessionUser(req);
+    if (p.startsWith('/api/') && !user) return sendJson(res, 401, { error: '請先登入' });
+    if (p === '/api/me') return sendJson(res, 200, { user: publicUser(user) });
+    if (p === '/api/settings' && req.method === 'POST') {
+      const b = await readBody(req), s = user.settings;
+      s.salary = Math.max(0, num(b.salary, s.salary));
+      s.allowanceName = String(b.allowanceName || s.allowanceName).slice(0, 20) || '津貼';
+      s.allowancePerDay = Math.max(0, num(b.allowancePerDay, s.allowancePerDay));
+      s.laborDeduction = Math.max(0, num(b.laborDeduction, s.laborDeduction));
+      s.healthDeduction = Math.max(0, num(b.healthDeduction, s.healthDeduction));
+      s.settleDay = Math.min(28, Math.max(1, Math.round(num(b.settleDay, s.settleDay))));
+      ['weekdayRate1', 'weekdayRate2', 'restRate1', 'restRate2', 'restRate3']
+        .forEach(k => { s[k] = Math.max(0, num(b[k], s[k])); });
+      save();
+      return sendJson(res, 200, { ok: true, user: publicUser(user) });
+    }
+    if (p === '/api/records' && req.method === 'POST') {
+      const b = await readBody(req), rec = cleanRecord(b);
+      if (!rec.date) return sendJson(res, 400, { error: '請選日期' });
+      const i = user.records.findIndex(r => r.id === rec.id);
+      if (i >= 0) user.records[i] = rec; else user.records.push(rec);
+      user.records.sort((a, b2) => a.date.localeCompare(b2.date));
+      save();
+      return sendJson(res, 200, { ok: true, user: publicUser(user) });
+    }
+    const delMatch = /^\/api\/records\/([a-f0-9]+)$/.exec(p);
+    if (delMatch && req.method === 'DELETE') {
+      user.records = user.records.filter(r => r.id !== delMatch[1]);
+      save();
+      return sendJson(res, 200, { ok: true, user: publicUser(user) });
+    }
+    if (p === '/api/actual' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (!/^\d{4}-\d{2}$/.test(b.period || '')) return sendJson(res, 400, { error: '期別不對' });
+      if (b.amount === '' || b.amount == null) delete user.actuals[b.period];
+      else user.actuals[b.period] = num(b.amount);
+      save();
+      return sendJson(res, 200, { ok: true, user: publicUser(user) });
+    }
+    if (p === '/api/export.csv') {
+      const period = url.searchParams.get('period') || '';
+      const s = user.settings;
+      let rows = user.records;
+      if (/^\d{4}-\d{2}$/.test(period)) {
+        const r = periodRange(period, s.settleDay);
+        rows = rows.filter(x => x.date > r.startExclusive && x.date <= r.end);
+      }
+      const hourly = s.salary / 240;
+      const ot = x => Math.round(hourly * (
+        Math.min(x.weekdayHours, 2) * s.weekdayRate1 + Math.max(x.weekdayHours - 2, 0) * s.weekdayRate2 +
+        Math.min(x.restHours, 2) * s.restRate1 + Math.max(Math.min(x.restHours, 8) - 2, 0) * s.restRate2 +
+        Math.max(x.restHours - 8, 0) * s.restRate3));
+      const esc = v => '"' + String(v).replace(/"/g, '""') + '"';
+      const lines = [['日期', s.allowanceName, '平日加班時數', '休息日加班時數', '請假扣款', '當日加班費', '當日津貼', '備註'].map(esc).join(',')];
+      rows.forEach(x => lines.push([x.date, x.allowance ? '有' : '無', x.weekdayHours, x.restHours,
+        x.leaveDeduction, ot(x), x.allowance ? s.allowancePerDay : 0, x.note].map(esc).join(',')));
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="overtime-${period || 'all'}.csv"`
+      });
+      return res.end('\uFEFF' + lines.join('\r\n'));
+    }
+    if (p === '/api/delete-all' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (!checkPw(user, String(b.password || '')))
+        return sendJson(res, 400, { error: '密碼不對，沒有刪除' });
+      root.users = root.users.filter(u => u.id !== user.id);
+      Object.keys(root.sessions).forEach(k => { if (root.sessions[k] === user.id) delete root.sessions[k]; });
+      save();
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; Path=/; Max-Age=0' });
+    }
+    return sendJson(res, 404, { error: '找不到這一頁' });
+  } catch (e) {
+    console.error(e);
+    return sendJson(res, 500, { error: '系統忙碌中，請稍後再試' });
+  }
+});
+process.on('SIGTERM', async () => { clearTimeout(saveTimer); if (DATABASE_URL) await writeToDb(); process.exit(0); });
+initStorage().then(() => server.listen(PORT, () => console.log('加班薪資追蹤網站已啟動，連接埠 ' + PORT)));
