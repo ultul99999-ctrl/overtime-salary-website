@@ -65,6 +65,23 @@ label.f{display:block;margin:13px 0 5px;font-weight:700;color:#cfc7ae;font-size:
 #sysModal .btns button{flex:1}
 p{line-height:1.75}
 @media(max-width:560px){.wrap{padding:18px 12px 70px}h1{font-size:24px}.badge{width:50px;height:50px;flex-basis:50px}.badge svg{width:34px;height:34px}.sub{letter-spacing:1px;font-size:14px}.card{padding:17px 15px}.big{font-size:40px}.grid2{grid-template-columns:1fr}.period b{font-size:15px}.rec{align-items:flex-start}.rec>div:last-child{display:flex;flex-direction:column;gap:6px}}
+
+/* 火焰分寶總管理風格（只套後台） */
+.flame-admin{background:#15151d;border:1px solid #8a6d2f;border-radius:14px;padding:22px;color:#eee}
+.flame-admin .fa-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.flame-admin .fa-head h2{font-size:22px;color:#f5c542;margin:0;border:0;padding:0}
+.flame-admin .fa-muted{color:#aaa;font-size:14px;line-height:1.6}
+.flame-admin .fa-card{background:#1d1a10;border:1px solid #c9971c;border-radius:12px;padding:16px 18px;margin:14px 0}
+.flame-admin .fa-card>h3,.flame-admin .fa-card>h2{margin:0 0 8px;font-size:19px;color:#f5c542;border:0;padding:0}
+.flame-admin .fa-big{font-size:34px;font-weight:800;color:#fff;line-height:1.2}
+.flame-admin .fa-nums{display:flex;gap:18px;flex-wrap:wrap;margin-top:8px;font-size:15px}
+.flame-admin button{width:auto;background:#c9971c;color:#111;border:0;border-radius:8px;padding:9px 14px;font-weight:700;cursor:pointer;margin:2px;font-size:14px}
+.flame-admin button.gray,.flame-admin button.ghost{background:#2a2a35;color:#eee;border:0}
+.flame-admin button.danger{background:#8e2323;color:#fff}
+.flame-admin table{width:100%;border-collapse:collapse;font-size:14px}
+.flame-admin th,.flame-admin td{border-bottom:1px solid #333;padding:9px 6px;text-align:left;vertical-align:top;color:#eee}
+.flame-admin .rec{border-bottom:1px solid #333;padding:9px 6px}
+@media(max-width:700px){.flame-admin{padding:14px}.flame-admin table{font-size:12px}.flame-admin button{padding:7px 9px}}
 </style>
 <link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0a0a0c"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="上班族薪資"><link rel="apple-touch-icon" href="/icon-192.png"></head>
 <body>
@@ -116,8 +133,8 @@ p{line-height:1.75}
 </div>
 
 
-<div class="card hidden" id="adminWrap">
-<h2 style="margin:0 0 8px">總管理員後台（賣家用）</h2>
+<div class="card hidden flame-admin" id="adminWrap">
+<div class="fa-head"><h2>🔥 總管理後台</h2><button class="gray" onclick="adminLogout()">登出</button></div><p class="fa-muted">買家送出註冊申請後會出現在下面。確認付款後按該筆的「開通帳號」，買家就能用申請的帳號密碼登入。</p>
 <div id="adminCard">
 <div id="adminLogin">
 <label class="f">管理員密碼</label><input id="adminPw" type="password" autocomplete="off">
@@ -125,26 +142,17 @@ p{line-height:1.75}
 <button onclick="adminLogin()">管理員登入</button>
 </div>
 <div id="adminPanel" class="hidden">
-<h3>👁 瀏覽人次</h3>
-<p class="hint" id="visitsHint">載入中…</p>
-<h3>🔧 維修模式</h3>
-<p class="hint" id="maintHint">改網站前先開啟，訪客會看到「目前維修中，請稍後」，15 分鐘後自動關閉。後台不受影響。</p>
-<button class="gray" id="maintBtn" onclick="toggleMaintenance()">開啟維修模式</button>
-<p class="hint">買家送出註冊申請後會出現在下面。確認付款後按該筆的「開通帳號」，買家就能用申請的帳號密碼登入。</p>
-<h3>🔑 密碼重設申請（<span id="resetTotal">0</span> 筆）</h3>
-<div id="resetList"><p style="color:#a99f83">載入中…</p></div>
-<h3>⏳ 待開通申請（<span id="pendingTotal">0</span> 人等開通）</h3>
-<div id="pendingList"><p style="color:#a99f83">載入中…</p></div>
-<h3>申請與買家（共 <span id="userTotal">0</span> 人）</h3>
-<p class="hint">即時名單，每 30 秒自動更新，也可以按重新整理。</p>
-<p class="hint" id="notifyHint">有人註冊時寄信通知：檢查中…</p>
-<div style="height:10px"></div>
-<button class="gray" onclick="testNotify()">寄測試通知信到我的信箱</button>
+<div class="fa-card"><h3>👁 瀏覽人次</h3><div id="visitsHint">載入中…</div></div>
+<div class="fa-card"><h3>✉ 註冊通知信</h3><p class="fa-muted" id="notifyHint">有人註冊時寄信通知：檢查中…</p><p style="margin:10px 0 0"><button onclick="testNotify()">寄測試通知信到我的信箱</button></p></div>
+<div class="fa-card"><h3>🔧 維修模式</h3><p class="fa-muted" id="maintHint">改網站前先開啟，訪客會看到「目前維修中，請稍後」，15 分鐘後自動關閉。總管理後台不受影響。</p><p style="margin:10px 0 0"><button id="maintBtn" onclick="toggleMaintenance()">開啟維修模式</button></p></div>
+<div class="fa-card"><h3>📝 待開通申請（<span id="pendingTotal">0</span> 人等開通）</h3><div id="pendingList"><p class="fa-muted">載入中…</p></div></div>
+<div class="fa-card"><h3>🔑 密碼重設申請（<span id="resetTotal">0</span> 筆）</h3><div id="resetList"><p class="fa-muted">載入中…</p></div></div>
+<h3 style="color:#f5c542">申請與買家（共 <span id="userTotal">0</span> 人）</h3>
+<p class="fa-muted">即時名單，每 30 秒自動更新，也可以按重新整理。</p>
 <label class="f">搜尋帳號或信箱</label><input id="userSearch" placeholder="輸入帳號或信箱關鍵字" autocomplete="off" oninput="onUserSearch()">
 <div style="height:10px"></div>
 <button class="gray" onclick="loadUsers(true)">重新整理買家名單</button>
-<div id="userList"><p style="color:#a99f83">載入中…</p></div>
-<button class="gray" onclick="adminLogout()">管理員登出</button>
+<div id="userList"><p class="fa-muted">載入中…</p></div>
 </div>
 </div>
 </div>
@@ -489,7 +497,7 @@ async function loadUsers(manual){
 try{const q=$('userSearch')?$('userSearch').value.trim():'';
 const d=await api('/api/admin/users'+(q?'?q='+encodeURIComponent(q):''));
 $('userTotal').textContent=d.total;
-if($('visitsHint')&&d.visits)$('visitsHint').textContent='總造訪 '+d.visits.total+'｜今天 '+d.visits.today+'｜昨天 '+d.visits.yesterday+'｜近 7 天 '+d.visits.week+(d.visits.since?'｜開始統計 '+d.visits.since:'')+'（同一個 IP 一天只計 1 次）';
+if($('visitsHint')&&d.visits)$('visitsHint').innerHTML='<div class="fa-muted">總造訪人次</div><div class="fa-big">'+Number(d.visits.total||0).toLocaleString('zh-TW')+'</div><div class="fa-nums"><span>今天 <b>'+d.visits.today+'</b></span><span>昨天 <b>'+d.visits.yesterday+'</b></span><span>近 7 天 <b>'+d.visits.week+'</b></span></div><div class="fa-muted" style="margin-top:8px">'+(d.visits.since?'開始統計：'+d.visits.since:'')+'（只有總管理看得到，同 IP 一天記一次）</div>';
 if($('pendingTotal'))$('pendingTotal').textContent=d.pendingCount||0;
 window.__maintenance=!!d.maintenance;
 if($('maintBtn'))$('maintBtn').textContent=window.__maintenance?'關閉維修模式（目前維修中）':'開啟維修模式';
